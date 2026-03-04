@@ -1,0 +1,149 @@
+name: CI — MBRAS Backend Challenge
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  # ─── Etapa 1: Lint & Style ──────────────────────────────────────────────
+  lint:
+    name: "1️⃣  Lint & Style Check"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install lint tools
+        run: pip install ruff
+
+      - name: Run Ruff linter
+        run: ruff check . --select E,F,W --ignore E501
+
+      - name: Check formatting
+        run: ruff format --check .
+
+  # ─── Etapa 2: Type Check ───────────────────────────────────────────────
+  typecheck:
+    name: "2️⃣  Type Check (mypy)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install mypy
+
+      - name: Run mypy
+        run: mypy sentiment_analyzer.py main.py --ignore-missing-imports --no-strict-optional
+
+  # ─── Etapa 3: Unit Tests ───────────────────────────────────────────────
+  test:
+    name: "3️⃣  Unit Tests"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run mandatory tests
+        run: pytest tests/test_analyzer.py -v --tb=short
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: .pytest_cache/
+
+  # ─── Etapa 4: Performance Tests ────────────────────────────────────────
+  performance:
+    name: "4️⃣  Performance Tests"
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run performance tests
+        env:
+          RUN_PERF: "1"
+        run: pytest tests/test_performance.py -v --tb=short
+
+  # ─── Etapa 5: Integration (API smoke test) ────────────────────────────
+  integration:
+    name: "5️⃣  Integration / API Smoke Test"
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Start server in background
+        run: uvicorn main:app --host 0.0.0.0 --port 8000 &
+
+      - name: Wait for server to be ready
+        run: |
+          for i in $(seq 1 20); do
+            curl -sf http://localhost:8000/health && break
+            sleep 1
+          done
+
+      - name: Smoke test — sample request
+        run: |
+          RESPONSE=$(curl -sf -X POST http://localhost:8000/analyze-feed \
+            -H 'Content-Type: application/json' \
+            -d @examples/sample_request.json)
+          echo "$RESPONSE" | python3 -c "
+          import sys, json
+          data = json.load(sys.stdin)
+          assert 'sentiment_analysis' in data, 'Missing sentiment_analysis'
+          assert 'trending_topics' in data, 'Missing trending_topics'
+          assert 'user_influence' in data, 'Missing user_influence'
+          print('✅ Smoke test passed')
+          "
+
+      - name: Smoke test — 422 for window=123
+        run: |
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" -X POST http://localhost:8000/analyze-feed \
+            -H 'Content-Type: application/json' \
+            -d '{"time_window_minutes": 123, "messages": [{"user_id": "user_abc123", "content": "teste", "timestamp": "'"$(date -u +%Y-%m-%dT%H:%M:%SZ)"'", "hashtags": []}]}')
+          [ "$STATUS" = "422" ] && echo "✅ 422 test passed" || (echo "❌ Expected 422, got $STATUS" && exit 1)
+
+      - name: Smoke test — 400 for invalid user_id
+        run: |
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" -X POST http://localhost:8000/analyze-feed \
+            -H 'Content-Type: application/json' \
+            -d '{"time_window_minutes": 60, "messages": [{"user_id": "invalid-user", "content": "teste", "timestamp": "'"$(date -u +%Y-%m-%dT%H:%M:%SZ)"'", "hashtags": []}]}')
+          [ "$STATUS" = "400" ] && echo "✅ 400 test passed" || (echo "❌ Expected 400, got $STATUS" && exit 1)
